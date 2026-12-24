@@ -21,6 +21,13 @@ cargo test                             # the ported suite, 12 tests
 
 `std` only: no crates, no `unsafe`, no nightly features.
 
+Measured: median 1,495,229 tok/sec (5 runs, Apple M5 Ultra, rustc 1.100 stable,
+`./bench.sh 5`; spread 1,493,098-1,499,028). Blood's hand-vectorized decoder
+reports 10,036,060 tok/sec on an M5 Pro with `--lto full`. The gap is Blood's
+interleaved Tile/Strip SIMD packing, which this port leaves to LLVM because
+`std::simd` is still unstable on stable rustc; re-packing with target intrinsics
+is the documented follow-up.
+
 ## Notes on the port
 
 - `std::simd` is still unstable on stable rustc (verified on 1.100), so the
