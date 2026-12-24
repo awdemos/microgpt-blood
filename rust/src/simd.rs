@@ -84,6 +84,30 @@ impl V16 {
         return Self(unsafe { _mm_mul_ps(self.0, o.0) });
     }
 
+    #[inline(always)]
+    pub fn sub(self, o: Self) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        return Self(unsafe { vsubq_f32(self.0, o.0) });
+        #[cfg(target_arch = "x86_64")]
+        return Self(unsafe { _mm_sub_ps(self.0, o.0) });
+    }
+
+    #[inline(always)]
+    pub fn max(self, o: Self) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        return Self(unsafe { vmaxq_f32(self.0, o.0) });
+        #[cfg(target_arch = "x86_64")]
+        return Self(unsafe { _mm_max_ps(self.0, o.0) });
+    }
+
+    #[inline(always)]
+    pub fn div(self, o: Self) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        return Self(unsafe { vdivq_f32(self.0, o.0) });
+        #[cfg(target_arch = "x86_64")]
+        return Self(unsafe { _mm_div_ps(self.0, o.0) });
+    }
+
     /// `a * b + self`.
     #[inline(always)]
     pub fn fma(self, a: Self, b: Self) -> Self {
@@ -159,6 +183,33 @@ impl V16 {
             self.0[1] * o.0[1],
             self.0[2] * o.0[2],
             self.0[3] * o.0[3],
+        ])
+    }
+    #[inline(always)]
+    pub fn sub(self, o: Self) -> Self {
+        Self([
+            self.0[0] - o.0[0],
+            self.0[1] - o.0[1],
+            self.0[2] - o.0[2],
+            self.0[3] - o.0[3],
+        ])
+    }
+    #[inline(always)]
+    pub fn max(self, o: Self) -> Self {
+        Self([
+            self.0[0].max(o.0[0]),
+            self.0[1].max(o.0[1]),
+            self.0[2].max(o.0[2]),
+            self.0[3].max(o.0[3]),
+        ])
+    }
+    #[inline(always)]
+    pub fn div(self, o: Self) -> Self {
+        Self([
+            self.0[0] / o.0[0],
+            self.0[1] / o.0[1],
+            self.0[2] / o.0[2],
+            self.0[3] / o.0[3],
         ])
     }
     #[inline(always)]
