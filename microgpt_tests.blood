@@ -1,0 +1,166 @@
+namespace microgpt
+
+const TINY: str = "emma\nolivia\r\n\nava\nisabella\nsophia\nmia\ncharlotte\namelia\n"
+
+priv struct Fixture { corpus: Corpus, tok: Tokenizer, t: Trainer, tokens: Vec<u64> }
+
+priv fn Fixture.new(steps: u64) -> Fixture {
+    let rng = Rng.new(42)
+    let corpus = Corpus.parse(std.bytes.of_str(TINY))
+    let tok = Tokenizer.from_text(corpus)
+    let t = Trainer.new(tok.vocab_size(), mut rng)
+    let tokens: Vec<u64> = []
+    for step in 0..steps {
+        let d = corpus.docs[step % corpus.docs.len()]
+        tok.encode(corpus.text.view_of()[d.from..d.to], mut tokens)
+        let _ = t.step(tokens, step, steps)
+    }
+    let first = corpus.docs[0]
+    tok.encode(corpus.text.view_of()[first.from..first.to], mut tokens)
+    Fixture { corpus: move corpus, tok: move tok, t: move t, tokens: move tokens }
+}
+
+test "the shape constants match the array types" {
+    assert PosActs {}.x_out.len() == N_EMBD
+    assert LayerActs {}.aw.len() == N_HEAD * BLOCK_SIZE
+    assert LayerActs {}.mlp_pre.len() == MLP_DIM
+    assert ATTN_SCALE == 1.0 / HEAD_DIM.to_f32().sqrt()
+    assert Layout.new(27).total == 4192
+}
+
+test "the generator is xorshift64" {
+    let r = Rng.new(42)
+    assert r.next() == 45454805674
+    assert r.next() == 11532217803599905471
+    assert r.next() == 10021416941527320954
+}
+
+test "a shuffle keeps every item" {
+    let r = Rng.new(7)
+    let xs: Vec<u64> = []
+    for i in 0..50u64 { xs.push(i) }
+    r.shuffle(mut xs)
+    assert xs[0] != 0 || xs[1] != 1 || xs[2] != 2
+    xs.sort()
+    for i in 0..50u64 { assert xs[i] == i }
+}
+
+test "blank lines and carriage returns are dropped" {
+    let c = Corpus.parse(std.bytes.of_str("ab\r\n\n\r\ncd"))
+    assert c.docs.len() == 2
+    assert c.docs[0].from == 0 && c.docs[0].to == 2
+    assert c.docs[1].from == 7 && c.docs[1].to == 9
+}
+
+test "encoding wraps a document in BOS and cuts it to one block" {
+    let c = Corpus.parse(std.bytes.of_str("cab"))
+    let tok = Tokenizer.from_text(c)
+    assert tok.vocab_size() == 4
+    let out: Vec<u64> = []
+    tok.encode(b"cab", mut out)
+    assert out == [3, 2, 0, 1, 3]
+    tok.encode(b"aaaaaaaaaaaaaaa", mut out)
+    assert out.len() == BLOCK_SIZE + 1 && out[BLOCK_SIZE] == 3
+    tok.encode(b"aaaaaaaaaaaaaaaabbbb", mut out)
+    assert out.len() == BLOCK_SIZE + 1 && out[BLOCK_SIZE] == 0
+}
+
+test "any byte can be a character" {
+    let bytes: Vec<u8> = []
+    for b in 0..256u64 { if b != 10 && b != 13 { bytes.push(b.to_u8()) } }
+    let c = Corpus.parse(move bytes)
+    let tok = Tokenizer.from_text(c)
+    assert tok.vocab_size() == 255
+    let rng = Rng.new(1)
+    let t = Trainer.new(tok.vocab_size(), mut rng)
+    let m = Decoder.new(t.layout, t.weights)
+    assert m.generate(tok, 1.0, mut rng).len() <= BLOCK_SIZE
+}
+
+test "fast_exp is close to exp" {
+    for i in 0..200u64 {
+        let x = i.to_f32() * -0.1
+        let ratio = fast_exp(x) / x.exp()
+        assert ratio > 0.99 && ratio < 1.07
+        assert std.simd.f32x4.lane(fast_exp4(std.simd.f32x4.splat(x)), 2) == fast_exp(x)
+    }
+}
+
+priv fn slope(mut f: Fixture, at: u64, size: u64) -> f32 {
+    let g = f.t.grads.clone()
+    let ss: f32 = 0.0
+    for i in at..at + size { ss += g[i] * g[i] }
+    let norm = ss.sqrt()
+    let before = f.t.weights.clone()
+    let h: f32 = 0.01
+    for i in at..at + size { f.t.weights[i] = before[i] + h * g[i] / norm }
+    let up = f.t.loss(f.tokens)
+    for i in at..at + size { f.t.weights[i] = before[i] - h * g[i] / norm }
+    let down = f.t.loss(f.tokens)
+    f.t.weights = move before
+    (up - down) / (2.0 * h) / norm
+}
+
+test "gradients match finite differences for every matrix" {
+    let f = Fixture.new(60)
+    let _ = f.t.loss(f.tokens)
+    f.t.backward(f.tokens)
+    let l = f.t.layout
+    let p = l.layer(0)
+    assert (slope(mut f, 0, l.wpe) - 1.0).abs() < 0.05
+    assert (slope(mut f, l.wpe, l.lm_head - l.wpe) - 1.0).abs() < 0.05
+    assert (slope(mut f, l.lm_head, l.layers - l.lm_head) - 1.0).abs() < 0.03
+    assert (slope(mut f, p.wq, ATTN_SIZE) - 1.0).abs() < 0.1
+    assert (slope(mut f, p.wk, ATTN_SIZE) - 1.0).abs() < 0.1
+    assert (slope(mut f, p.wv, ATTN_SIZE) - 1.0).abs() < 0.03
+    assert (slope(mut f, p.wo, ATTN_SIZE) - 1.0).abs() < 0.03
+    assert (slope(mut f, p.fc1, FC_SIZE) - 1.0).abs() < 0.03
+    assert (slope(mut f, p.fc2, FC_SIZE) - 1.0).abs() < 0.03
+}
+
+test "the decoder's logits match the training forward pass" {
+    let f = Fixture.new(200)
+    let m = Decoder.new(f.t.layout, f.t.weights)
+    let vocab = f.tok.vocab_size()
+    let logits = Logits {}
+    let largest: f32 = 0.0
+    for pos in 0..BLOCK_SIZE {
+        let token = pos * 7 % vocab
+        f.t.forward(token, pos)
+        m.forward(token, pos, mut logits)
+        for i in 0..vocab {
+            let want = f.t.logits[pos * vocab + i]
+            assert (logits.vals[i] - want).abs() < 2e-5
+            largest = if want.abs() > largest { want.abs() } else { largest }
+        }
+    }
+    assert largest > 1.0
+}
+
+test "training learns" {
+    let fresh = Fixture.new(0)
+    let trained = Fixture.new(300)
+    assert fresh.t.loss(fresh.tokens) > 2.0
+    assert trained.t.loss(trained.tokens) < 1.5
+}
+
+test "a run prints its progress and ten samples" {
+    provide { std.sys.Stdio.Capture } {
+        run(Corpus.parse(std.bytes.of_str(TINY)), 100, 50)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("num docs: 8\nvocab size: 15\n")
+        assert out.contains("step    1 / 100 | loss ")
+        assert out.contains("step  100 / 100 | loss ")
+        assert out.contains("\nsample 10: ")
+        assert out.contains(" tok/sec\n")
+    }
+}
+
+test "a missing or empty file is an error, not a trap" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert main() == 1
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/names.txt", "\n\n")?
+        assert main() == 1
+    }
+}

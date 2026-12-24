@@ -1,0 +1,5 @@
+Package {
+    name: "microgpt"
+    version: "0.1.0"
+    entry: "microgpt.main"
+}

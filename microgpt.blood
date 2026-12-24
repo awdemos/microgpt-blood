@@ -1,0 +1,888 @@
+namespace microgpt
+
+pub const N_EMBD: u64 = 16
+pub const N_HEAD: u64 = 4
+pub const N_LAYER: u64 = 1
+pub const BLOCK_SIZE: u64 = 16
+pub const HEAD_DIM: u64 = N_EMBD / N_HEAD
+pub const MLP_DIM: u64 = 4 * N_EMBD
+
+const ATTN_SCALE: f32 = 0.5
+
+const NUM_STEPS: u64 = 20000
+const BENCH_TOKENS: u64 = 5000000
+const TEMPERATURE: f32 = 0.5
+
+pub struct Rng { priv state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@inline pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+@inline pub fn Rng.uniform(mut r: Rng) -> f64 {
+    (r.next() >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+pub fn Rng.gauss(mut r: Rng, std_dev: f32) -> f32 {
+    let u1 = r.uniform().max(1e-30)
+    let u2 = r.uniform()
+    std_dev * ((-2.0 * u1.ln()).sqrt() * (std.f64.TAU * u2).cos()).to_f32()
+}
+
+pub fn Rng.shuffle<T: Copy>(mut r: Rng, mut xs: [T]) {
+    let i = xs.len()
+    while i > 1 {
+        i -= 1
+        let j = (r.uniform() * (i + 1).to_f64()).to_u64()
+        let tmp = xs[i]
+        xs[i] = xs[j]
+        xs[j] = tmp
+    }
+}
+
+@derive(Copy)
+pub struct Span { from: u64, to: u64 }
+
+pub struct Corpus { text: Vec<u8>, docs: Vec<Span> }
+
+pub fn Corpus.parse(move text: Vec<u8>) -> Corpus {
+    let docs: Vec<Span> = []
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || text[i] == '\n' {
+            let to = i
+            while to > from && text[to - 1] == '\r' { to -= 1 }
+            if to > from { docs.push(Span { from, to }) }
+            from = i + 1
+        }
+    }
+    Corpus { text: move text, docs: move docs }
+}
+
+pub struct Tokenizer { priv ids: [u64; 256], priv chars: Vec<u8> }
+
+pub fn Tokenizer.from_text(c: Corpus) -> Tokenizer {
+    let seen: [bool; 256] = [false; 256]
+    for d in c.docs {
+        for b in c.text[d.from..d.to] { seen[b.to_u64()] = true }
+    }
+    let ids: [u64; 256] = [0; 256]
+    let chars: Vec<u8> = []
+    for b in 0..256u64 {
+        if seen[b] {
+            ids[b] = chars.len()
+            chars.push(b.to_u8())
+        }
+    }
+    Tokenizer { ids, chars: move chars }
+}
+
+pub fn Tokenizer.bos(t: Tokenizer) -> u64 { t.chars.len() }
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 { t.chars.len() + 1 }
+pub fn Tokenizer.id(t: Tokenizer, b: u8) -> u64 { t.ids[b.to_u64()] }
+pub fn Tokenizer.char(t: Tokenizer, id: u64) -> u8 { t.chars[id] }
+
+pub fn Tokenizer.encode(t: Tokenizer, doc: [u8], mut out: Vec<u64>) {
+    out.clear()
+    out.push(t.bos())
+    for b in doc {
+        if out.len() > BLOCK_SIZE { return }
+        out.push(t.id(b))
+    }
+    if out.len() <= BLOCK_SIZE { out.push(t.bos()) }
+}
+
+const ATTN_SIZE: u64 = N_EMBD * N_EMBD
+const FC_SIZE: u64 = MLP_DIM * N_EMBD
+const LAYER_SIZE: u64 = 4 * ATTN_SIZE + 2 * FC_SIZE
+
+@derive(Copy)
+pub struct Layout { vocab: u64, wpe: u64, lm_head: u64, layers: u64, total: u64 }
+
+@derive(Copy)
+pub struct LayerLayout { wq: u64, wk: u64, wv: u64, wo: u64, fc1: u64, fc2: u64 }
+
+pub fn Layout.new(vocab: u64) -> Layout {
+    let embed = vocab * N_EMBD
+    let lm_head = embed + BLOCK_SIZE * N_EMBD
+    let layers = lm_head + embed
+    Layout { vocab, wpe: embed, lm_head, layers, total: layers + N_LAYER * LAYER_SIZE }
+}
+
+@inline pub fn Layout.layer(l: Layout, li: u64) -> LayerLayout {
+    let wq = l.layers + li * LAYER_SIZE
+    let fc1 = wq + 4 * ATTN_SIZE
+    LayerLayout {
+        wq,
+        wk: wq + ATTN_SIZE,
+        wv: wq + 2 * ATTN_SIZE,
+        wo: wq + 3 * ATTN_SIZE,
+        fc1,
+        fc2: fc1 + FC_SIZE,
+    }
+}
+
+pub fn init_params(l: Layout, mut rng: Rng) -> Vec<f32> {
+    let w: Vec<f32> = Vec.with_capacity(l.total)
+    for _ in 0..l.layers { w.push(rng.gauss(0.02)) }
+    for _ in 0..N_LAYER {
+        for _ in 0..3 * ATTN_SIZE { w.push(rng.gauss(0.02)) }
+        for _ in 0..ATTN_SIZE { w.push(rng.gauss(0.0)) }
+        for _ in 0..FC_SIZE { w.push(rng.gauss(0.02)) }
+        for _ in 0..FC_SIZE { w.push(rng.gauss(0.0)) }
+    }
+    w
+}
+
+@inline(always) priv fn zero4() -> simd<f32, 4> { std.simd.f32x4.splat(0.0) }
+
+@inline(always) priv fn load4(xs: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(xs, at) }
+
+@inline(always) priv fn hsum4(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+@inline(always) priv fn dot4(a: [f32], ai: u64, b: [f32], bi: u64) -> f32 {
+    hsum4(load4(a, ai) * load4(b, bi))
+}
+
+@inline(always) priv fn matvec(w: [f32], x: [f32], mut out: [f32]) {
+    let nin = x.len()
+    for r in 0..out.len() {
+        let row = w[r * nin..(r + 1) * nin]
+        let s0 = zero4()
+        let s1 = zero4()
+        let c: u64 = 0
+        while c < nin {
+            s0 = std.simd.f32x4.fma(load4(row, c), load4(x, c), s0)
+            s1 = std.simd.f32x4.fma(load4(row, c + 4), load4(x, c + 4), s1)
+            c += 8
+        }
+        out[r] = hsum4(s0 + s1)
+    }
+}
+
+@inline(always) priv fn axpy(mut y: [f32], yi: u64, s: f32, x: [f32], xi: u64, n: u64) {
+    let vs = std.simd.f32x4.splat(s)
+    let c: u64 = 0
+    while c < n {
+        let v = std.simd.f32x4.fma(vs, load4(x, xi + c), load4(y, yi + c))
+        std.simd.f32x4.store_slice(v, mut y, yi + c)
+        c += 4
+    }
+}
+
+@inline(always) priv fn matvec_bwd(w: [f32], mut dw: [f32], at: u64, x: [f32], dout: [f32], mut dx: [f32]) {
+    let nin = x.len()
+    for r in 0..dout.len() {
+        axpy(mut dx, 0, dout[r], w, at + r * nin, nin)
+        axpy(mut dw, at + r * nin, dout[r], x, 0, nin)
+    }
+}
+
+@inline(always) priv fn rmsnorm(x: [f32; 16], mut out: [f32; 16]) -> f32 {
+    let ss = zero4()
+    for i in 0..4u64 {
+        let v = load4(x, 4 * i)
+        ss = std.simd.f32x4.fma(v, v, ss)
+    }
+    let scale = 1.0 / (hsum4(ss) / 16.0 + 1e-5).sqrt()
+    for i in 0..16u64 { out[i] = x[i] * scale }
+    scale
+}
+
+@inline(always) priv fn rmsnorm_bwd(x: [f32; 16], scale: f32, dout: [f32; 16], mut dx: [f32; 16]) {
+    let dot: f32 = 0.0
+    for i in 0..4u64 { dot += dot4(dout, 4 * i, x, 4 * i) }
+    let coeff = scale * scale * scale / 16.0 * dot
+    for i in 0..16u64 { dx[i] += scale * dout[i] - coeff * x[i] }
+}
+
+@inline(always) @overflow(wrap) pub fn fast_exp(x: f32) -> f32 {
+    std.f32.from_bits(((x * EXP_SCALE).to_i32() + EXP_BIAS).to_u32())
+}
+
+const EXP_SCALE: f32 = 12102203.1615614
+const EXP_BIAS: i32 = 1065353216
+
+priv fn softmax(logits: [f32], mut probs: [f32]) {
+    let mx = logits[0]
+    for x in logits { mx = if x > mx { x } else { mx } }
+    let sum: f32 = 0.0
+    for i in 0..logits.len() {
+        probs[i] = (logits[i] - mx).exp()
+        sum += probs[i]
+    }
+    let inv = 1.0 / sum
+    for i in 0..logits.len() { probs[i] *= inv }
+}
+
+pub struct LayerActs {
+    x_in: [f32; 16] = [0.0; 16]
+    xn_attn: [f32; 16] = [0.0; 16]
+    scale_attn: f32 = 0.0
+    q: [f32; 16] = [0.0; 16]
+    aw: [f32; 64] = [0.0; 64]
+    attn_out: [f32; 16] = [0.0; 16]
+    x_mid: [f32; 16] = [0.0; 16]
+    xn_mlp: [f32; 16] = [0.0; 16]
+    scale_mlp: f32 = 0.0
+    mlp_pre: [f32; 64] = [0.0; 64]
+    mlp_post: [f32; 64] = [0.0; 64]
+}
+
+pub struct PosActs {
+    x_embed: [f32; 16] = [0.0; 16]
+    scale_init: f32 = 0.0
+    x_out: [f32; 16] = [0.0; 16]
+}
+
+pub struct Trainer {
+    layout: Layout
+    weights: Vec<f32>
+    grads: Vec<f32>
+    priv adam_m: Vec<f32>
+    priv adam_v: Vec<f32>
+    priv keys: Vec<f32>
+    priv vals: Vec<f32>
+    priv d_keys: Vec<f32>
+    priv d_vals: Vec<f32>
+    priv pos_acts: Vec<PosActs>
+    priv layer_acts: Vec<LayerActs>
+    logits: Vec<f32>
+    priv probs: Vec<f32>
+    priv d_logits: Vec<f32>
+}
+
+pub fn Trainer.new(vocab: u64, mut rng: Rng) -> Trainer {
+    let layout = Layout.new(vocab)
+    let kv = N_LAYER * BLOCK_SIZE * N_EMBD
+    Trainer {
+        layout,
+        weights: init_params(layout, mut rng),
+        grads: Vec.filled(layout.total, 0.0),
+        adam_m: Vec.filled(layout.total, 0.0),
+        adam_v: Vec.filled(layout.total, 0.0),
+        keys: Vec.filled(kv, 0.0),
+        vals: Vec.filled(kv, 0.0),
+        d_keys: Vec.filled(kv, 0.0),
+        d_vals: Vec.filled(kv, 0.0),
+        pos_acts: Vec.filled(BLOCK_SIZE, PosActs {}),
+        layer_acts: Vec.filled(BLOCK_SIZE * N_LAYER, LayerActs {}),
+        logits: Vec.filled(BLOCK_SIZE * vocab, 0.0),
+        probs: Vec.filled(BLOCK_SIZE * vocab, 0.0),
+        d_logits: Vec.filled(vocab, 0.0),
+    }
+}
+
+pub fn Trainer.forward(mut t: Trainer, token: u64, pos: u64) {
+    let l = t.layout
+    let w = t.weights.view_of()
+    let x: [f32; 16] = [0.0; 16]
+    for i in 0..N_EMBD { x[i] = w[token * N_EMBD + i] + w[l.wpe + pos * N_EMBD + i] }
+    let xn: [f32; 16] = [0.0; 16]
+    t.pos_acts[pos].x_embed = x
+    t.pos_acts[pos].scale_init = rmsnorm(x, mut xn)
+    x = xn
+
+    for li in 0..N_LAYER {
+        let p = l.layer(li)
+        let a = LayerActs {}
+        a.x_in = x
+        a.scale_attn = rmsnorm(x, mut a.xn_attn)
+
+        let k: [f32; 16] = [0.0; 16]
+        let v: [f32; 16] = [0.0; 16]
+        matvec(w[p.wq..], a.xn_attn, mut a.q)
+        matvec(w[p.wk..], a.xn_attn, mut k)
+        matvec(w[p.wv..], a.xn_attn, mut v)
+        let base = li * BLOCK_SIZE * N_EMBD
+        for i in 0..N_EMBD {
+            t.keys[base + pos * N_EMBD + i] = k[i]
+            t.vals[base + pos * N_EMBD + i] = v[i]
+        }
+
+        for h in 0..N_HEAD {
+            let hs = h * HEAD_DIM
+            let row = h * BLOCK_SIZE
+            let mx = std.f32.NEG_INFINITY
+            for i in 0..=pos {
+                let s = dot4(a.q, hs, t.keys, base + i * N_EMBD + hs) * ATTN_SCALE
+                a.aw[row + i] = s
+                mx = if s > mx { s } else { mx }
+            }
+            let sum: f32 = 0.0
+            for i in 0..=pos {
+                let e = fast_exp(a.aw[row + i] - mx)
+                a.aw[row + i] = e
+                sum += e
+            }
+            let inv = 1.0 / sum
+            for i in 0..=pos {
+                a.aw[row + i] *= inv
+                axpy(mut a.attn_out, hs, a.aw[row + i], t.vals, base + i * N_EMBD + hs, HEAD_DIM)
+            }
+        }
+
+        matvec(w[p.wo..], a.attn_out, mut x)
+        for i in 0..N_EMBD { x[i] += a.x_in[i] }
+        a.x_mid = x
+
+        a.scale_mlp = rmsnorm(x, mut a.xn_mlp)
+        matvec(w[p.fc1..], a.xn_mlp, mut a.mlp_pre)
+        for i in 0..MLP_DIM {
+            let h = a.mlp_pre[i]
+            a.mlp_post[i] = if h > 0.0 { h * h } else { 0.0 }
+        }
+        matvec(w[p.fc2..], a.mlp_post, mut x)
+        for i in 0..N_EMBD { x[i] += a.x_mid[i] }
+        t.layer_acts[pos * N_LAYER + li] = a
+    }
+
+    t.pos_acts[pos].x_out = x
+    matvec(w[l.lm_head..], x, mut t.logits.slice_mut(pos * l.vocab, (pos + 1) * l.vocab))
+}
+
+pub fn Trainer.loss(mut t: Trainer, tokens: [u64]) -> f32 {
+    let n = tokens.len() - 1
+    let vocab = t.layout.vocab
+    let total: f32 = 0.0
+    for pos in 0..n {
+        t.forward(tokens[pos], pos)
+        let from = pos * vocab
+        softmax(t.logits.view_of()[from..from + vocab], mut t.probs.slice_mut(from, from + vocab))
+        total -= (t.probs[from + tokens[pos + 1]] + 1e-30).ln()
+    }
+    total / n.to_f32()
+}
+
+pub fn Trainer.backward(mut t: Trainer, tokens: [u64]) {
+    let l = t.layout
+    let n = tokens.len() - 1
+    let inv_n = 1.0 / n.to_f32()
+    let w = t.weights.view_of()
+    for x in mut t.d_keys { x = 0.0 }
+    for x in mut t.d_vals { x = 0.0 }
+
+    for back in 0..n {
+        let pos = n - 1 - back
+        for i in 0..l.vocab {
+            let hit: f32 = if i == tokens[pos + 1] { 1.0 } else { 0.0 }
+            t.d_logits[i] = (t.probs[pos * l.vocab + i] - hit) * inv_n
+        }
+        let at: view PosActs = t.pos_acts[pos]
+        let dx: [f32; 16] = [0.0; 16]
+        matvec_bwd(w, mut t.grads, l.lm_head, at.x_out, t.d_logits, mut dx)
+
+        for up in 0..N_LAYER {
+            let li = N_LAYER - 1 - up
+            let p = l.layer(li)
+            let a: view LayerActs = t.layer_acts[pos * N_LAYER + li]
+
+            let d_h: [f32; 64] = [0.0; 64]
+            matvec_bwd(w, mut t.grads, p.fc2, a.mlp_post, dx, mut d_h)
+            for i in 0..MLP_DIM {
+                let h = a.mlp_pre[i]
+                d_h[i] = if h > 0.0 { 2.0 * h * d_h[i] } else { 0.0 }
+            }
+            let d_xn: [f32; 16] = [0.0; 16]
+            matvec_bwd(w, mut t.grads, p.fc1, a.xn_mlp, d_h, mut d_xn)
+            rmsnorm_bwd(a.x_mid, a.scale_mlp, d_xn, mut dx)
+
+            let d_ao: [f32; 16] = [0.0; 16]
+            matvec_bwd(w, mut t.grads, p.wo, a.attn_out, dx, mut d_ao)
+
+            let d_q: [f32; 16] = [0.0; 16]
+            let base = li * BLOCK_SIZE * N_EMBD
+            for h in 0..N_HEAD {
+                let hs = h * HEAD_DIM
+                let row = h * BLOCK_SIZE
+                let d_aw: [f32; 16] = [0.0; 16]
+                let dot: f32 = 0.0
+                for i in 0..=pos {
+                    let kv = base + i * N_EMBD + hs
+                    d_aw[i] = dot4(d_ao, hs, t.vals, kv)
+                    dot += d_aw[i] * a.aw[row + i]
+                    axpy(mut t.d_vals, kv, a.aw[row + i], d_ao, hs, HEAD_DIM)
+                }
+                for i in 0..=pos {
+                    let kv = base + i * N_EMBD + hs
+                    let d_score = a.aw[row + i] * (d_aw[i] - dot) * ATTN_SCALE
+                    axpy(mut d_q, hs, d_score, t.keys, kv, HEAD_DIM)
+                    axpy(mut t.d_keys, kv, d_score, a.q, hs, HEAD_DIM)
+                }
+            }
+
+            let here = base + pos * N_EMBD
+            let d_xa: [f32; 16] = [0.0; 16]
+            matvec_bwd(w, mut t.grads, p.wq, a.xn_attn, d_q, mut d_xa)
+            matvec_bwd(w, mut t.grads, p.wk, a.xn_attn, t.d_keys.view_of()[here..here + 16], mut d_xa)
+            matvec_bwd(w, mut t.grads, p.wv, a.xn_attn, t.d_vals.view_of()[here..here + 16], mut d_xa)
+            rmsnorm_bwd(a.x_in, a.scale_attn, d_xa, mut dx)
+        }
+
+        let d_embed: [f32; 16] = [0.0; 16]
+        rmsnorm_bwd(at.x_embed, at.scale_init, dx, mut d_embed)
+        axpy(mut t.grads, tokens[pos] * N_EMBD, 1.0, d_embed, 0, N_EMBD)
+        axpy(mut t.grads, l.wpe + pos * N_EMBD, 1.0, d_embed, 0, N_EMBD)
+    }
+}
+
+pub fn Trainer.clip_grads(mut t: Trainer) {
+    let ss = zero4()
+    let i: u64 = 0
+    while i < t.grads.len() {
+        let g = load4(t.grads, i)
+        ss = std.simd.f32x4.fma(g, g, ss)
+        i += 4
+    }
+    let norm = hsum4(ss).sqrt()
+    if norm > 1.0 {
+        let scale = 1.0 / norm
+        for g in mut t.grads { g *= scale }
+    }
+}
+
+pub fn Trainer.adam_step(mut t: Trainer, step: u64, lr: f32) {
+    let b1: f32 = 0.9
+    let b2: f32 = 0.999
+    let done = (step + 1).to_f32()
+    let v_b1 = std.simd.f32x4.splat(b1)
+    let v_b2 = std.simd.f32x4.splat(b2)
+    let v_a1 = std.simd.f32x4.splat(1.0 - b1)
+    let v_a2 = std.simd.f32x4.splat(1.0 - b2)
+    let fix1 = std.simd.f32x4.splat(1.0 - b1.pow(done))
+    let fix2 = std.simd.f32x4.splat(1.0 - b2.pow(done))
+    let eps = std.simd.f32x4.splat(1e-8)
+    let v_lr = std.simd.f32x4.splat(lr)
+    let i: u64 = 0
+    while i < t.weights.len() {
+        let g = load4(t.grads, i)
+        let m = v_b1 * load4(t.adam_m, i) + v_a1 * g
+        let v = v_b2 * load4(t.adam_v, i) + v_a2 * g * g
+        let w = load4(t.weights, i) - v_lr * (m / fix1) / (std.simd.f32x4.sqrt(v / fix2) + eps)
+        std.simd.f32x4.store_slice(m, mut t.adam_m, i)
+        std.simd.f32x4.store_slice(v, mut t.adam_v, i)
+        std.simd.f32x4.store_slice(w, mut t.weights, i)
+        std.simd.f32x4.store_slice(zero4(), mut t.grads, i)
+        i += 4
+    }
+}
+
+pub fn Trainer.step(mut t: Trainer, tokens: [u64], step: u64, num_steps: u64) -> f32 {
+    let loss = t.loss(tokens)
+    t.backward(tokens)
+    t.clip_grads()
+    let progress = step.to_f32() / num_steps.to_f32()
+    t.adam_step(step, 3e-3 * 0.5 * (1.0 + (std.f32.PI * progress).cos()))
+    loss
+}
+
+@derive(Copy)
+pub struct V16 { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4> }
+
+@inline(always) priv fn V16.zero() -> V16 { V16 { a: zero4(), b: zero4(), c: zero4(), d: zero4() } }
+
+@inline(always) priv fn V16.of(x: [f32; 16]) -> V16 {
+    V16 { a: load4(x, 0), b: load4(x, 4), c: load4(x, 8), d: load4(x, 12) }
+}
+
+@inline(always) priv fn V16.add(x: V16, y: V16) -> V16 {
+    V16 { a: x.a + y.a, b: x.b + y.b, c: x.c + y.c, d: x.d + y.d }
+}
+
+@inline(always) priv fn V16.scale(x: V16, s: simd<f32, 4>) -> V16 {
+    V16 { a: x.a * s, b: x.b * s, c: x.c * s, d: x.d * s }
+}
+
+@inline(always) priv fn V16.fma(x: V16, y: V16, s: simd<f32, 4>) -> V16 {
+    V16 {
+        a: std.simd.f32x4.fma(y.a, s, x.a),
+        b: std.simd.f32x4.fma(y.b, s, x.b),
+        c: std.simd.f32x4.fma(y.c, s, x.c),
+        d: std.simd.f32x4.fma(y.d, s, x.d),
+    }
+}
+
+@inline(always) priv fn V16.rms_scale(x: V16) -> f32 {
+    let ss = std.simd.f32x4.fma(x.b, x.b, x.a * x.a)
+    ss = std.simd.f32x4.fma(x.d, x.d, std.simd.f32x4.fma(x.c, x.c, ss))
+    1.0 / (hsum4(ss) * (1.0 / 16.0) + 1e-5).sqrt()
+}
+
+@inline(always) priv fn V16.rmsnorm(x: V16) -> V16 { x.scale(std.simd.f32x4.splat(x.rms_scale())) }
+
+@inline(always) priv fn lane4(v: simd<f32, 4>, i: u64) -> simd<f32, 4> {
+    std.simd.f32x4.splat(std.simd.f32x4.lane(v, i))
+}
+
+pub struct Tile { cols: [V16; 16] }
+
+priv fn Tile.pack(w: [f32], nin: u64, rows: [u64; 16], cols: [u64; 16]) -> Tile {
+    let t = Tile { cols: [V16.zero(); 16] }
+    for c in 0..16u64 {
+        let col: [f32; 16] = [0.0; 16]
+        for r in 0..16u64 { col[r] = w[rows[r] * nin + cols[c]] }
+        t.cols[c] = V16.of(col)
+    }
+    t
+}
+
+@inline(always) priv fn Tile.mul4(t: Tile, at: u64, x: simd<f32, 4>, acc: V16) -> V16 {
+    acc.fma(t.cols[at], lane4(x, 0))
+        .fma(t.cols[at + 1], lane4(x, 1))
+        .fma(t.cols[at + 2], lane4(x, 2))
+        .fma(t.cols[at + 3], lane4(x, 3))
+}
+
+@inline(always) priv fn Tile.start4(t: Tile, at: u64, x: simd<f32, 4>) -> V16 {
+    t.cols[at].scale(lane4(x, 0))
+        .fma(t.cols[at + 1], lane4(x, 1))
+        .fma(t.cols[at + 2], lane4(x, 2))
+        .fma(t.cols[at + 3], lane4(x, 3))
+}
+
+@inline(always) priv fn Tile.mul(t: Tile, x: V16) -> V16 {
+    t.start4(0, x.a).add(t.start4(4, x.b)).add(t.start4(8, x.c).add(t.start4(12, x.d)))
+}
+
+@inline(always) priv fn Tile.mul_long(t: Tile, x: V16) -> V16 {
+    t.mul4(8, x.c, t.start4(0, x.a)).add(t.mul4(12, x.d, t.start4(4, x.b)))
+}
+
+pub struct Strip { cols: [simd<f32, 4>; 16] }
+
+@inline(always) priv fn Strip.half(t: Strip, at: u64, x: simd<f32, 4>, y: simd<f32, 4>) -> simd<f32, 4> {
+    let s = t.cols[at] * lane4(x, 0)
+    s = std.simd.f32x4.fma(t.cols[at + 1], lane4(x, 1), s)
+    s = std.simd.f32x4.fma(t.cols[at + 2], lane4(x, 2), s)
+    s = std.simd.f32x4.fma(t.cols[at + 3], lane4(x, 3), s)
+    s = std.simd.f32x4.fma(t.cols[at + 8], lane4(y, 0), s)
+    s = std.simd.f32x4.fma(t.cols[at + 9], lane4(y, 1), s)
+    s = std.simd.f32x4.fma(t.cols[at + 10], lane4(y, 2), s)
+    std.simd.f32x4.fma(t.cols[at + 11], lane4(y, 3), s)
+}
+
+@inline(always) priv fn Strip.mul(t: Strip, x: V16) -> simd<f32, 4> {
+    t.half(0, x.a, x.c) + t.half(4, x.b, x.d)
+}
+
+const INTERLEAVED: [u64; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+const IN_ORDER: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+pub struct Prefix { x_in: V16, q: V16, k: V16, v: V16 }
+
+pub struct PackedLayer { wo: Tile, fc1: [Tile; 4], fc2: [Tile; 4], wq: Tile, wk: Tile, wv: Tile }
+
+@inline(always) priv fn PackedLayer.prefix(p: PackedLayer, x: V16) -> Prefix {
+    let xn = x.rmsnorm()
+    Prefix { x_in: x, q: p.wq.mul(xn), k: p.wk.mul(xn), v: p.wv.mul(xn) }
+}
+
+pub struct Decoder {
+    vocab: u64
+    priv layers: Vec<PackedLayer>
+    priv lm_head: Vec<Strip>
+    priv prefixes: Vec<Prefix>
+    priv keys: Vec<V16>
+    priv vals: Vec<V16>
+}
+
+pub fn Decoder.new(l: Layout, w: [f32]) -> Decoder {
+    let layers: Vec<PackedLayer> = []
+    for li in 0..N_LAYER {
+        let p = l.layer(li)
+        let fc1 = w[p.fc1..]
+        let fc2 = w[p.fc2..]
+        layers.push(PackedLayer {
+            wq: Tile.pack(w[p.wq..], N_EMBD, INTERLEAVED, IN_ORDER),
+            wk: Tile.pack(w[p.wk..], N_EMBD, INTERLEAVED, IN_ORDER),
+            wv: Tile.pack(w[p.wv..], N_EMBD, INTERLEAVED, IN_ORDER),
+            wo: Tile.pack(w[p.wo..], N_EMBD, IN_ORDER, INTERLEAVED),
+            fc1: [
+                Tile.pack(fc1, N_EMBD, IN_ORDER, IN_ORDER),
+                Tile.pack(fc1[16 * N_EMBD..], N_EMBD, IN_ORDER, IN_ORDER),
+                Tile.pack(fc1[32 * N_EMBD..], N_EMBD, IN_ORDER, IN_ORDER),
+                Tile.pack(fc1[48 * N_EMBD..], N_EMBD, IN_ORDER, IN_ORDER),
+            ],
+            fc2: [
+                Tile.pack(fc2, MLP_DIM, IN_ORDER, IN_ORDER),
+                Tile.pack(fc2[16..], MLP_DIM, IN_ORDER, IN_ORDER),
+                Tile.pack(fc2[32..], MLP_DIM, IN_ORDER, IN_ORDER),
+                Tile.pack(fc2[48..], MLP_DIM, IN_ORDER, IN_ORDER),
+            ],
+        })
+    }
+
+    let lm_head: Vec<Strip> = []
+    for s in 0..(l.vocab + 3) / 4 {
+        let strip = Strip { cols: [zero4(); 16] }
+        for c in 0..N_EMBD {
+            let col: [f32; 4] = [0.0; 4]
+            for i in 0..4u64 {
+                let r = if 4 * s + i < l.vocab { 4 * s + i } else { 0 }
+                col[i] = w[l.lm_head + r * N_EMBD + c]
+            }
+            strip.cols[c] = std.simd.f32x4.from_array(col)
+        }
+        lm_head.push(strip)
+    }
+
+    let prefixes: Vec<Prefix> = Vec.with_capacity(l.vocab * BLOCK_SIZE)
+    for tok in 0..l.vocab {
+        for pos in 0..BLOCK_SIZE {
+            let x: [f32; 16] = [0.0; 16]
+            for i in 0..N_EMBD { x[i] = w[tok * N_EMBD + i] + w[l.wpe + pos * N_EMBD + i] }
+            prefixes.push(layers[0].prefix(V16.of(x).rmsnorm()))
+        }
+    }
+    Decoder {
+        vocab: l.vocab,
+        layers: move layers,
+        lm_head: move lm_head,
+        prefixes: move prefixes,
+        keys: Vec.filled(N_LAYER * BLOCK_SIZE, V16.zero()),
+        vals: Vec.filled(N_LAYER * BLOCK_SIZE, V16.zero()),
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn fast_exp4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let bits = std.simd.f32x4.to_i32(x * std.simd.f32x4.splat(EXP_SCALE)) + std.simd.i32x4.splat(EXP_BIAS)
+    let b = std.simd.i32x4.to_array(bits)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(b[0].to_u32()),
+        std.f32.from_bits(b[1].to_u32()),
+        std.f32.from_bits(b[2].to_u32()),
+        std.f32.from_bits(b[3].to_u32()),
+    ])
+}
+
+@inline(always) priv fn relu_squared(x: simd<f32, 4>) -> simd<f32, 4> {
+    let r = std.simd.f32x4.max(x, zero4())
+    r * r
+}
+
+pub struct Logits {
+    vals: [f32; 260] = [0.0; 260]
+    priv top: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+}
+
+@inline(always) priv fn score4(q: V16, k: V16) -> simd<f32, 4> {
+    let s = std.simd.f32x4.fma(q.b, k.b, q.a * k.a)
+    s = std.simd.f32x4.fma(q.d, k.d, std.simd.f32x4.fma(q.c, k.c, s))
+    s * std.simd.f32x4.splat(ATTN_SCALE)
+}
+
+pub fn Decoder.forward(mut m: Decoder, token: u64, pos: u64, mut out: Logits) {
+    let x = V16.zero()
+    for li in 0..N_LAYER {
+        let p = if li == 0 { m.prefixes[token * BLOCK_SIZE + pos] } else { m.layers[li].prefix(x) }
+        let base = li * BLOCK_SIZE
+        m.keys[base + pos] = p.k
+        m.vals[base + pos] = p.v
+        let keys = m.keys.view_of()[base..base + pos]
+        let vals = m.vals.view_of()[base..base + pos]
+
+        let own = score4(p.q, p.k)
+        let scores: [simd<f32, 4>; 16] = [zero4(); 16]
+        let mx0 = own
+        let mx1 = own
+        let i: u64 = 0
+        while i + 1 < pos {
+            scores[i] = score4(p.q, keys[i])
+            scores[i + 1] = score4(p.q, keys[i + 1])
+            mx0 = std.simd.f32x4.max(mx0, scores[i])
+            mx1 = std.simd.f32x4.max(mx1, scores[i + 1])
+            i += 2
+        }
+        if i < pos {
+            scores[i] = score4(p.q, keys[i])
+            mx0 = std.simd.f32x4.max(mx0, scores[i])
+        }
+        let mx = std.simd.f32x4.max(mx0, mx1)
+
+        let sum0 = fast_exp4(own - mx)
+        let sum1 = zero4()
+        let ao0 = p.v.scale(sum0)
+        let ao1 = V16.zero()
+        i = 0
+        while i + 1 < pos {
+            let e0 = fast_exp4(scores[i] - mx)
+            let e1 = fast_exp4(scores[i + 1] - mx)
+            sum0 = sum0 + e0
+            sum1 = sum1 + e1
+            ao0 = ao0.fma(vals[i], e0)
+            ao1 = ao1.fma(vals[i + 1], e1)
+            i += 2
+        }
+        if i < pos {
+            let e = fast_exp4(scores[i] - mx)
+            sum1 = sum1 + e
+            ao1 = ao1.fma(vals[i], e)
+        }
+        let ao = ao0.add(ao1).scale(std.simd.f32x4.splat(1.0) / (sum0 + sum1))
+
+        let layer: view PackedLayer = m.layers[li]
+        x = layer.wo.mul(ao).add(p.x_in)
+
+        let s = x.rms_scale()
+        let h = [V16.zero(); 4]
+        for b in 0..4u64 {
+            let y = layer.fc1[b].mul_long(x)
+            h[b] = V16 { a: relu_squared(y.a), b: relu_squared(y.b), c: relu_squared(y.c), d: relu_squared(y.d) }
+        }
+        let y0 = V16.zero()
+        let y1 = V16.zero()
+        let y2 = V16.zero()
+        let y3 = V16.zero()
+        for b in 0..4u64 {
+            y0 = layer.fc2[b].mul4(0, h[b].a, y0)
+            y1 = layer.fc2[b].mul4(4, h[b].b, y1)
+            y2 = layer.fc2[b].mul4(8, h[b].c, y2)
+            y3 = layer.fc2[b].mul4(12, h[b].d, y3)
+        }
+        x = x.fma(y0.add(y1).add(y2.add(y3)), std.simd.f32x4.splat(s * s))
+    }
+    let top0 = std.simd.f32x4.splat(-3.0e38)
+    let top1 = top0
+    let n = m.lm_head.len()
+    let i: u64 = 0
+    while i < n {
+        let y0 = m.lm_head[i].mul(x)
+        std.simd.f32x4.store_slice(y0, mut out.vals, 4 * i)
+        top0 = std.simd.f32x4.max(top0, y0)
+        if i + 1 < n {
+            let y1 = m.lm_head[i + 1].mul(x)
+            std.simd.f32x4.store_slice(y1, mut out.vals, 4 * i + 4)
+            top1 = std.simd.f32x4.max(top1, y1)
+        }
+        i += 2
+    }
+    out.top = std.simd.f32x4.max(top0, top1)
+}
+
+pub fn Decoder.sample(m: Decoder, mut logits: Logits, inv_t: f32, mut rng: Rng) -> u64 {
+    let n = 4 * m.lm_head.len()
+    let v_t = std.simd.f32x4.splat(inv_t)
+    let v_mx = std.simd.f32x4.splat(std.simd.f32x4.reduce_max(logits.top) * inv_t)
+    let sum0 = zero4()
+    let sum1 = zero4()
+    let i: u64 = 0
+    while i < n {
+        let e0 = fast_exp4(load4(logits.vals, i) * v_t - v_mx)
+        std.simd.f32x4.store_slice(e0, mut logits.vals, i)
+        sum0 = sum0 + e0
+        if i + 4 < n {
+            let e1 = fast_exp4(load4(logits.vals, i + 4) * v_t - v_mx)
+            std.simd.f32x4.store_slice(e1, mut logits.vals, i + 4)
+            sum1 = sum1 + e1
+        }
+        i += 8
+    }
+    let total = hsum4(sum0 + sum1) - (n - m.vocab).to_f32() * logits.vals[0]
+    let r = rng.uniform().to_f32() * total
+    let cum: f32 = 0.0
+    let id: u64 = 0
+    for p in logits.vals[..m.vocab] {
+        cum += p
+        if r < cum { return id }
+        id += 1
+    }
+    m.vocab - 1
+}
+
+pub fn Decoder.generate(mut m: Decoder, tok: Tokenizer, inv_t: f32, mut rng: Rng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let logits = Logits {}
+    let id = tok.bos()
+    for pos in 0..BLOCK_SIZE {
+        m.forward(id, pos, mut logits)
+        id = m.sample(mut logits, inv_t, mut rng)
+        if id == tok.bos() { break }
+        out.push(tok.char(id))
+    }
+    out
+}
+
+pub fn Decoder.throughput(mut m: Decoder, n: u64, inv_t: f32, mut rng: Rng) -> f64 {
+    let bos = m.vocab - 1
+    let logits = Logits {}
+    let id = bos
+    let pos: u64 = 0
+    let start = std.perf.now_ns()
+    for _ in 0..n {
+        if pos >= BLOCK_SIZE { pos = 0 }
+        m.forward(id, pos, mut logits)
+        id = m.sample(mut logits, inv_t, mut rng)
+        pos = if id == bos { 0 } else { pos + 1 }
+    }
+    n.to_f64() / ((std.perf.now_ns() - start).to_f64() * 1e-9)
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn fixed4(x: f32) -> str { std.text.fmt_f64_fixed_ties_even(x.to_f64(), 4) }
+
+pub fn run(move corpus: Corpus, num_steps: u64, bench_tokens: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rng = Rng.new(42)
+    rng.shuffle(mut corpus.docs)
+    std.sys.Stdio.write_out("num docs: ${corpus.docs.len()}\n")?
+    let tok = Tokenizer.from_text(corpus)
+    std.sys.Stdio.write_out("vocab size: ${tok.vocab_size()}\n")?
+    let t = Trainer.new(tok.vocab_size(), mut rng)
+    std.sys.Stdio.write_out("num params: ${t.weights.len()}\n")?
+
+    let tokens: Vec<u64> = []
+    let average: f32 = 3.3
+    for step in 0..num_steps {
+        let d = corpus.docs[step % corpus.docs.len()]
+        tok.encode(corpus.text.view_of()[d.from..d.to], mut tokens)
+        let loss = t.step(tokens, step, num_steps)
+        average = average * 0.99 + loss * 0.01
+        let done = step + 1
+        if done % 100 == 0 || step == 0 || done == num_steps {
+            let at = pad("$done", 4)
+            std.sys.Stdio.write_out("step $at / $num_steps | loss ${fixed4(loss)}  (avg ${fixed4(average)})\n")?
+        }
+    }
+
+    std.sys.Stdio.write_out("\ninference\n")?
+    let m = Decoder.new(t.layout, t.weights)
+    for i in 1..=10u64 {
+        let name = std.text.from_utf8_lossy(m.generate(tok, 1.0 / TEMPERATURE, mut rng))
+        std.sys.Stdio.write_out("sample ${pad("$i", 2)}: $name\n")?
+    }
+    let rate = m.throughput(bench_tokens, 1.0 / TEMPERATURE, mut rng)
+    let shown = pad(std.text.fmt_f64_fixed_ties_even(rate, 0), 14)
+    std.sys.Stdio.write_out("  blood fp32+SIMD $shown tok/sec\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let path = if args.len() > 0 { args[0].clone() } else { "data/names.txt" }
+    try {
+        let corpus = Corpus.parse(std.sys.Fs.read(path)?)
+        if corpus.docs.is_empty() {
+            std.sys.Stdio.eprintln("No text in $path")
+            return 1
+        }
+        run(move corpus, NUM_STEPS, BENCH_TOKENS)?
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("Cannot use $p")
+            1
+        },
+    }
+}
