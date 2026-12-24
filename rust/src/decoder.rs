@@ -1,20 +1,23 @@
-//! Inference pass: packed-weight decoder with a prefix table, fast exp, and
-//! unnormalized sampling. Faithful port of microGPT-Blood's `Decoder`, scalar
-//! f32 (LLVM vectorizes the inner loops; no nightly SIMD, no unsafe).
+//! Inference pass: prefix table, fast exp, unnormalized sampling, and
+//! 4-lane SIMD matmuls via `crate::simd` (NEON on aarch64, SSE2 on x86-64,
+//! portable fallback elsewhere; no nightly, no dependencies).
 //!
 //! Blood packs weights into interleaved SIMD Tiles/Strips (microgpt.blood
 //! lines 525-635): `Tile.pack` permutes rows by INTERLEAVED/IN_ORDER so one
 //! 16-wide vector op covers all 4 heads at once (SIMD lane j of `score4` is
 //! exactly head j's 4-dim dot product), and `Strip` stores lm_head rows in
-//! 4-lane groups. This port keeps plain row-major weights and scalar loops;
-//! the math is identical and re-packing is a documented follow-up
-//! optimization.
+//! 4-row groups with row 0 duplicated into padding slots (line 629), which is
+//! what makes the sampler's padding-mass correction exact. This port keeps
+//! row-major weights and gets its vectors from 4-row blocks and 4-lane
+//! accumulators instead; the math is identical (summation order differs, the
+//! parity test holds it within 2e-5 of the Trainer).
 
 use std::time::Instant;
 
-use crate::math::{fast_exp, fast_exp4};
+use crate::math::fast_exp;
 use crate::model::{Layout, ATTN_SCALE, BLOCK_SIZE, HEAD_DIM, MLP_DIM, N_EMBD, N_HEAD, N_LAYER};
 use crate::rng::Rng;
+use crate::simd::{fast_exp4 as vfast_exp4, matvec4, V16};
 use crate::tokenizer::Tokenizer;
 
 /// Largest vocab the fixed logit buffer supports: 256 bytes + BOS = 257,
@@ -55,6 +58,8 @@ pub struct Decoder {
     vals: Vec<[f32; 16]>,
 }
 
+// ---- rmsnorm ----
+
 /// Same rmsnorm as Trainer's (scale = 1/sqrt(mean(x^2) + 1e-5)); returns the
 /// scale, writes the normalized vector to `out`.
 fn rmsnorm(x: &[f32; 16], out: &mut [f32; 16]) -> f32 {
@@ -67,18 +72,6 @@ fn rmsnorm(x: &[f32; 16], out: &mut [f32; 16]) -> f32 {
         out[i] = x[i] * scale;
     }
     scale
-}
-
-/// Row-major matvec, identical op order to Trainer::matvec.
-fn matvec(w: &[f32], x: &[f32], out: &mut [f32]) {
-    let nin = x.len();
-    for r in 0..out.len() {
-        let mut s = 0.0f32;
-        for i in 0..nin {
-            s += w[r * nin + i] * x[i];
-        }
-        out[r] = s;
-    }
 }
 
 impl Decoder {
@@ -106,9 +99,9 @@ impl Decoder {
                 let mut q = [0.0f32; 16];
                 let mut k = [0.0f32; 16];
                 let mut v = [0.0f32; 16];
-                matvec(&w[l0.wq as usize..], &xn, &mut q);
-                matvec(&w[l0.wk as usize..], &xn, &mut k);
-                matvec(&w[l0.wv as usize..], &xn, &mut v);
+                matvec4(&w[l0.wq as usize..], &xn, &mut q);
+                matvec4(&w[l0.wk as usize..], &xn, &mut k);
+                matvec4(&w[l0.wv as usize..], &xn, &mut v);
                 prefixes.push(Prefix { x_in, q, k, v });
             }
         }
@@ -132,37 +125,31 @@ impl Decoder {
         self.vals[pos] = p.v;
 
         let mut attn_out = [0.0f32; 16];
-        // Per-head attention in Trainer::forward's exact op order. Blood's
-        // decoder does this with one 16-wide score vector whose lane j is
-        // head j (INTERLEAVED packing), so the two agree.
+        // Per-head attention with 4-lane dots. Blood's decoder does this with
+        // one 16-wide score vector whose lane j is head j (INTERLEAVED
+        // packing); the per-head 4-dim dots are the same math.
         for h in 0..N_HEAD as usize {
             let hs = h * HEAD_DIM as usize;
+            let qv = V16::load(&p.q[hs..]);
             let mut scores = [0.0f32; BLOCK_SIZE as usize];
             let mut mx = f32::NEG_INFINITY;
             for i in 0..=pos {
-                let mut s = 0.0f32;
-                for d in 0..HEAD_DIM as usize {
-                    s += p.q[hs + d] * self.keys[i][hs + d];
-                }
-                s *= ATTN_SCALE;
+                let s = V16::load(&self.keys[i][hs..]).mul(qv).sum() * ATTN_SCALE;
                 scores[i] = s;
-                if s > mx {
-                    mx = s;
-                }
+                mx = mx.max(s);
             }
-            let mut sum = 0.0f32;
             let mut exps = [0.0f32; BLOCK_SIZE as usize];
-            for i in 0..=pos {
-                let e = fast_exp(scores[i] - mx);
-                exps[i] = e;
-                sum += e;
+            let mut sums = [0.0f32; 4];
+            for j in 0..=pos {
+                let e = fast_exp(scores[j] - mx);
+                exps[j] = e;
+                sums[j & 3] += e;
             }
-            let inv = 1.0 / sum;
+            let inv = 1.0 / ((sums[0] + sums[1]) + (sums[2] + sums[3]));
             for i in 0..=pos {
-                let a = exps[i] * inv;
-                for d in 0..HEAD_DIM as usize {
-                    attn_out[hs + d] += a * self.vals[i][hs + d];
-                }
+                let cur = V16::load(&attn_out[hs..]);
+                let vv = V16::load(&self.vals[i][hs..]);
+                V16::store(&mut attn_out[hs..], cur.fma(vv, V16::splat(exps[i] * inv)));
             }
         }
 
@@ -170,7 +157,7 @@ impl Decoder {
         let w = &self.w;
         // wo matvec + attention residual.
         let mut x = [0.0f32; 16];
-        matvec(&w[l0.wo as usize..], &attn_out, &mut x);
+        matvec4(&w[l0.wo as usize..], &attn_out, &mut x);
         for i in 0..16 {
             x[i] += p.x_in[i];
         }
@@ -184,37 +171,30 @@ impl Decoder {
         }
         let s = 1.0 / (ss / 16.0 + 1e-5).sqrt();
         let mut post = [0.0f32; MLP_DIM as usize];
-        for r in 0..MLP_DIM as usize {
-            let mut acc = 0.0f32;
-            for c in 0..N_EMBD as usize {
-                acc += w[l0.fc1 as usize + r * N_EMBD as usize + c] * x[c];
-            }
-            post[r] = if acc > 0.0 { acc * acc } else { 0.0 };
+        matvec4(&w[l0.fc1 as usize..], &x, &mut post);
+        for r in post.iter_mut() {
+            *r = if *r > 0.0 { *r * *r } else { 0.0 };
         }
         let s2 = s * s;
         let mut y = [0.0f32; 16];
-        matvec(&w[l0.fc2 as usize..], &post, &mut y);
+        matvec4(&w[l0.fc2 as usize..], &post, &mut y);
         for i in 0..16 {
             x[i] += y[i] * s2;
         }
 
         // lm_head (Blood lines 623-635, 752-767). Padded slots beyond vocab
-        // duplicate row 0 (Blood's Strip packs `else { 0 }` -> row 0), which
-        // is what lets sample() subtract (n - vocab) * vals[0] for the
-        // padding mass.
+        // duplicate row 0 (Blood's Strip maps out-of-range rows to 0, line
+        // 629), which is what lets sample() subtract (n - vocab) * vals[0].
         let vocab = self.vocab as usize;
         let n = 4 * ((vocab + 3) / 4);
+        matvec4(
+            &w[self.layout.lm_head as usize..],
+            &x,
+            &mut out.vals[..vocab],
+        );
         let mut top = f32::NEG_INFINITY;
-        for r in 0..vocab {
-            let mut acc = 0.0f32;
-            let row = self.layout.lm_head as usize + r * N_EMBD as usize;
-            for c in 0..N_EMBD as usize {
-                acc += w[row + c] * x[c];
-            }
-            out.vals[r] = acc;
-            if acc > top {
-                top = acc;
-            }
+        for j in 0..vocab {
+            top = top.max(out.vals[j]);
         }
         for j in vocab..n {
             out.vals[j] = out.vals[0];
@@ -233,20 +213,14 @@ impl Decoder {
         let vocab = self.vocab as usize;
         let n = 4 * ((vocab + 3) / 4);
         let v_mx = logits.top * inv_t;
+        let inv_v = V16::splat(inv_t);
+        let neg_mx = V16::splat(-v_mx);
         let mut sum = 0.0f32;
         let mut i = 0;
         while i < n {
-            let e = fast_exp4([
-                logits.vals[i] * inv_t - v_mx,
-                logits.vals[i + 1] * inv_t - v_mx,
-                logits.vals[i + 2] * inv_t - v_mx,
-                logits.vals[i + 3] * inv_t - v_mx,
-            ]);
-            logits.vals[i] = e[0];
-            logits.vals[i + 1] = e[1];
-            logits.vals[i + 2] = e[2];
-            logits.vals[i + 3] = e[3];
-            sum += e[0] + e[1] + e[2] + e[3];
+            let e = vfast_exp4(V16::load(&logits.vals[i..]).fma(inv_v, neg_mx));
+            V16::store(&mut logits.vals[i..], e);
+            sum += e.sum();
             i += 4;
         }
         let total = sum - (n - vocab) as f32 * logits.vals[0];
