@@ -146,6 +146,29 @@ impl V16 {
         Self::store(&mut a, self);
         a
     }
+
+    /// Broadcast lane `i` (0..4) to all lanes.
+    #[inline(always)]
+    pub fn splat_lane(self, i: u32) -> V16 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            return V16(match i {
+                0 => vdupq_n_f32(vgetq_lane_f32(self.0, 0)),
+                1 => vdupq_n_f32(vgetq_lane_f32(self.0, 1)),
+                2 => vdupq_n_f32(vgetq_lane_f32(self.0, 2)),
+                _ => vdupq_n_f32(vgetq_lane_f32(self.0, 3)),
+            });
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            return V16(match i {
+                0 => _mm_shuffle_ps::<0b00_00_00_00>(self.0, self.0),
+                1 => _mm_shuffle_ps::<0b01_01_01_01>(self.0, self.0),
+                2 => _mm_shuffle_ps::<0b10_10_10_10>(self.0, self.0),
+                _ => _mm_shuffle_ps::<0b11_11_11_11>(self.0, self.0),
+            });
+        }
+    }
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -229,6 +252,10 @@ impl V16 {
     pub fn to_array(self) -> [f32; 4] {
         self.0
     }
+    #[inline(always)]
+    pub fn splat_lane(self, i: u32) -> V16 {
+        Self([self.0[i as usize]; 4])
+    }
 }
 
 /// Blood's bit-trick exponential, 4 lanes at once. Same 7% bound as scalar
@@ -303,5 +330,158 @@ pub fn matvec4(w: &[f32], x: &[f32], out: &mut [f32]) {
         }
         out[r] = s;
         r += 1;
+    }
+}
+
+/// Blood's 16-wide vector (microgpt.blood `V16`): four 4-wide lanes
+/// `a,b,c,d`. Putting 16 output rows across the lanes lets a matvec reduce
+/// over input columns with plain FMA into those lanes and never horizontally,
+/// which is where Blood's decode throughput comes from. Built on the 4-wide
+/// `V16`, so NEON / SSE2 / scalar all work unchanged.
+#[derive(Clone, Copy)]
+pub struct W16 {
+    pub a: V16,
+    pub b: V16,
+    pub c: V16,
+    pub d: V16,
+}
+
+impl W16 {
+    #[inline(always)]
+    pub fn zero() -> Self {
+        Self {
+            a: V16::splat(0.0),
+            b: V16::splat(0.0),
+            c: V16::splat(0.0),
+            d: V16::splat(0.0),
+        }
+    }
+    /// Reads 16 contiguous floats. Safety: `s.len() >= 16`.
+    #[inline(always)]
+    pub fn load(s: &[f32]) -> Self {
+        debug_assert!(s.len() >= 16);
+        Self {
+            a: V16::load(&s[0..4]),
+            b: V16::load(&s[4..8]),
+            c: V16::load(&s[8..12]),
+            d: V16::load(&s[12..16]),
+        }
+    }
+    #[inline(always)]
+    pub fn of(x: [f32; 16]) -> Self {
+        Self::load(&x)
+    }
+    /// Writes 16 floats. Safety: `s.len() >= 16`.
+    #[inline(always)]
+    pub fn store(&self, s: &mut [f32]) {
+        debug_assert!(s.len() >= 16);
+        V16::store(&mut s[0..4], self.a);
+        V16::store(&mut s[4..8], self.b);
+        V16::store(&mut s[8..12], self.c);
+        V16::store(&mut s[12..16], self.d);
+    }
+    #[inline(always)]
+    pub fn add(self, o: Self) -> Self {
+        Self {
+            a: self.a.add(o.a),
+            b: self.b.add(o.b),
+            c: self.c.add(o.c),
+            d: self.d.add(o.d),
+        }
+    }
+    /// Multiply every lane by the broadcast `s`.
+    #[inline(always)]
+    pub fn scale(self, s: V16) -> Self {
+        Self {
+            a: self.a.mul(s),
+            b: self.b.mul(s),
+            c: self.c.mul(s),
+            d: self.d.mul(s),
+        }
+    }
+    /// `self + a * b`, with `b` a broadcast applied to every lane.
+    #[inline(always)]
+    pub fn fma(self, a: Self, b: V16) -> Self {
+        Self {
+            a: self.a.fma(a.a, b),
+            b: self.b.fma(a.b, b),
+            c: self.c.fma(a.c, b),
+            d: self.d.fma(a.d, b),
+        }
+    }
+    /// relu^2 on every lane (Blood's `relu_squared`, 2-homogeneous).
+    #[inline(always)]
+    pub fn relu_sq(self) -> Self {
+        let z = V16::splat(0.0);
+        let a = self.a.max(z);
+        let b = self.b.max(z);
+        let c = self.c.max(z);
+        let d = self.d.max(z);
+        Self {
+            a: a.mul(a),
+            b: b.mul(b),
+            c: c.mul(c),
+            d: d.mul(d),
+        }
+    }
+}
+
+pub const IN_ORDER: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Blood's `Tile` (microgpt.blood line 525): a 16x16 weight block stored as
+/// 16 packed columns, each a 16-wide vector holding one weight per output row.
+/// `Tile.mul` therefore maps all 16 output rows onto vector lanes and reduces
+/// over the 16 input columns with FMA -- no horizontal sums anywhere.
+#[derive(Clone, Copy)]
+pub struct Tile {
+    pub cols: [W16; 16],
+}
+
+impl Tile {
+    /// Pack row-major `w` (`nin` columns) so `cols[c][r] = w[rows[r]*nin + cols[c]]`.
+    pub fn pack(w: &[f32], nin: usize, rows: &[usize; 16], cols: &[usize; 16]) -> Self {
+        let mut t = Self {
+            cols: [W16::zero(); 16],
+        };
+        for c in 0..16 {
+            let mut col = [0.0f32; 16];
+            for r in 0..16 {
+                col[r] = w[rows[r] * nin + cols[c]];
+            }
+            t.cols[c] = W16::of(col);
+        }
+        t
+    }
+    /// First four input columns (broadcasts of sub-vector `x`) into a fresh
+    /// accumulator. `at` is the column-group offset (0, 4, 8, or 12).
+    #[inline(always)]
+    fn start4(&self, at: usize, x: V16) -> W16 {
+        self.cols[at]
+            .scale(x.splat_lane(0))
+            .fma(self.cols[at + 1], x.splat_lane(1))
+            .fma(self.cols[at + 2], x.splat_lane(2))
+            .fma(self.cols[at + 3], x.splat_lane(3))
+    }
+    /// Accumulate four input columns into `acc`.
+    #[inline(always)]
+    pub fn mul4(&self, at: usize, x: V16, acc: W16) -> W16 {
+        acc.fma(self.cols[at], x.splat_lane(0))
+            .fma(self.cols[at + 1], x.splat_lane(1))
+            .fma(self.cols[at + 2], x.splat_lane(2))
+            .fma(self.cols[at + 3], x.splat_lane(3))
+    }
+    /// Full 16x16 matvec: `out[r] = sum_c w[r*16+c] * x[c]`, no horizontal sum.
+    #[inline(always)]
+    pub fn mul(&self, x: W16) -> W16 {
+        self.start4(0, x.a)
+            .add(self.start4(4, x.b))
+            .add(self.start4(8, x.c).add(self.start4(12, x.d)))
+    }
+    /// Same math as `mul`, reassociated for instruction-level parallelism
+    /// (Blood's `mul_long`, used for fc1).
+    #[inline(always)]
+    pub fn mul_long(&self, x: W16) -> W16 {
+        self.mul4(8, x.c, self.start4(0, x.a))
+            .add(self.mul4(12, x.d, self.start4(4, x.b)))
     }
 }

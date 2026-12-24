@@ -17,7 +17,7 @@ use std::time::Instant;
 use crate::math::fast_exp;
 use crate::model::{Layout, ATTN_SCALE, BLOCK_SIZE, HEAD_DIM, MLP_DIM, N_EMBD, N_HEAD, N_LAYER};
 use crate::rng::Rng;
-use crate::simd::{fast_exp4 as vfast_exp4, matvec4, V16};
+use crate::simd::{fast_exp4 as vfast_exp4, matvec4, IN_ORDER, Tile, V16, W16};
 use crate::tokenizer::Tokenizer;
 
 /// Largest vocab the fixed logit buffer supports: 256 bytes + BOS = 257,
@@ -56,6 +56,10 @@ pub struct Decoder {
     prefixes: Vec<Prefix>,
     keys: Vec<[f32; 16]>,
     vals: Vec<[f32; 16]>,
+    /// fc1/fc2 packed as Blood Tiles (4 row-blocks of 16x16 each), so the MLP
+    /// matvecs keep output rows in vector lanes and skip horizontal sums.
+    fc1: [Tile; 4],
+    fc2: [Tile; 4],
 }
 
 // ---- rmsnorm ----
@@ -105,6 +109,53 @@ impl Decoder {
                 prefixes.push(Prefix { x_in, q, k, v });
             }
         }
+        // Pack fc1 (64x16) and fc2 (16x64) as Blood Tiles (microgpt.blood
+        // lines 608-618). fc1 splits into four 16x16 row-blocks; fc2 splits
+        // into four 16-row tiles each covering 16 of the 64 input columns.
+        let fc1w = &w[l0.fc1 as usize..];
+        let fc2w = &w[l0.fc2 as usize..];
+        let fc1 = [
+            Tile::pack(&fc1w[0..], N_EMBD as usize, &IN_ORDER, &IN_ORDER),
+            Tile::pack(
+                &fc1w[16 * N_EMBD as usize..],
+                N_EMBD as usize,
+                &IN_ORDER,
+                &IN_ORDER,
+            ),
+            Tile::pack(
+                &fc1w[32 * N_EMBD as usize..],
+                N_EMBD as usize,
+                &IN_ORDER,
+                &IN_ORDER,
+            ),
+            Tile::pack(
+                &fc1w[48 * N_EMBD as usize..],
+                N_EMBD as usize,
+                &IN_ORDER,
+                &IN_ORDER,
+            ),
+        ];
+        let fc2 = [
+            Tile::pack(&fc2w[0..], MLP_DIM as usize, &IN_ORDER, &IN_ORDER),
+            Tile::pack(
+                &fc2w[16..],
+                MLP_DIM as usize,
+                &IN_ORDER,
+                &IN_ORDER,
+            ),
+            Tile::pack(
+                &fc2w[32..],
+                MLP_DIM as usize,
+                &IN_ORDER,
+                &IN_ORDER,
+            ),
+            Tile::pack(
+                &fc2w[48..],
+                MLP_DIM as usize,
+                &IN_ORDER,
+                &IN_ORDER,
+            ),
+        ];
         Decoder {
             vocab: layout.vocab,
             layout: *layout,
@@ -112,6 +163,8 @@ impl Decoder {
             prefixes,
             keys: vec![[0.0; 16]; (N_LAYER * BLOCK_SIZE) as usize],
             vals: vec![[0.0; 16]; (N_LAYER * BLOCK_SIZE) as usize],
+            fc1,
+            fc2,
         }
     }
 
@@ -165,22 +218,30 @@ impl Decoder {
         // MLP WITHOUT a second rmsnorm (Blood's trick, lines 734-750):
         // relu^2 is 2-homogeneous, so fc2(relu^2(x*s)) == s^2 * fc2(relu^2(x));
         // fc1 runs on the unnormalized x and the fc2 result is scaled by s*s.
+        // Blood's Tile matvec: the 16 output rows live in vector lanes and the
+        // input-column reduction is plain FMA, so there are no horizontal sums.
         let mut ss = 0.0f32;
         for &v in &x {
             ss += v * v;
         }
         let s = 1.0 / (ss / 16.0 + 1e-5).sqrt();
-        let mut post = [0.0f32; MLP_DIM as usize];
-        matvec4(&w[l0.fc1 as usize..], &x, &mut post);
-        for r in post.iter_mut() {
-            *r = if *r > 0.0 { *r * *r } else { 0.0 };
+        let xv = W16::of(x);
+        let mut h = [W16::zero(); 4];
+        for b in 0..4 {
+            h[b] = self.fc1[b].mul_long(xv).relu_sq();
         }
-        let s2 = s * s;
-        let mut y = [0.0f32; 16];
-        matvec4(&w[l0.fc2 as usize..], &post, &mut y);
-        for i in 0..16 {
-            x[i] += y[i] * s2;
+        let mut y0 = W16::zero();
+        let mut y1 = W16::zero();
+        let mut y2 = W16::zero();
+        let mut y3 = W16::zero();
+        for b in 0..4 {
+            y0 = self.fc2[b].mul4(0, h[b].a, y0);
+            y1 = self.fc2[b].mul4(4, h[b].b, y1);
+            y2 = self.fc2[b].mul4(8, h[b].c, y2);
+            y3 = self.fc2[b].mul4(12, h[b].d, y3);
         }
+        let xout = W16::of(x).fma(y0.add(y1).add(y2.add(y3)), V16::splat(s * s));
+        xout.store(&mut x);
 
         // lm_head (Blood lines 623-635, 752-767). Padded slots beyond vocab
         // duplicate row 0 (Blood's Strip maps out-of-range rows to 0, line
