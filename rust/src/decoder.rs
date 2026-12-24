@@ -14,7 +14,8 @@
 
 use std::time::Instant;
 
-use crate::model::{Layout, ATTN_SCALE, BLOCK_SIZE, MLP_DIM, N_EMBD, N_LAYER};
+use crate::math::fast_exp;
+use crate::model::{Layout, ATTN_SCALE, BLOCK_SIZE, HEAD_DIM, MLP_DIM, N_EMBD, N_HEAD, N_LAYER};
 use crate::rng::Rng;
 use crate::simd::{fast_exp4 as vfast_exp4, matvec4, V16};
 use crate::tokenizer::Tokenizer;
@@ -52,29 +53,9 @@ pub struct Decoder {
     vocab: u64,
     layout: Layout,
     w: Vec<f32>,
-    /// wo with columns permuted INTERLEAVED, so matvec4 consumes the packed
-    /// attention output directly (Blood line 607).
-    wo_p: [f32; 256],
     prefixes: Vec<Prefix>,
     keys: Vec<[f32; 16]>,
     vals: Vec<[f32; 16]>,
-}
-
-/// Blood's INTERLEAVED row permutation (line 576): packed row r takes
-/// original row INTERLEAVED[r], so lane group j of a packed q/k/v holds
-/// head j at one dim -- one V16 op covers all heads.
-const INTERLEAVED: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
-
-/// 16x16 matvec with INTERLEAVED weight rows; init-time only, so scalar.
-fn matvec4_rows(w: &[f32], x: &[f32], out: &mut [f32]) {
-    for r in 0..16 {
-        let row = &w[INTERLEAVED[r] * 16..];
-        let mut s = 0.0f32;
-        for c in 0..16 {
-            s += row[c] * x[c];
-        }
-        out[r] = s;
-    }
 }
 
 // ---- rmsnorm ----
@@ -118,23 +99,16 @@ impl Decoder {
                 let mut q = [0.0f32; 16];
                 let mut k = [0.0f32; 16];
                 let mut v = [0.0f32; 16];
-                matvec4_rows(&w[l0.wq as usize..], &xn, &mut q);
-                matvec4_rows(&w[l0.wk as usize..], &xn, &mut k);
-                matvec4_rows(&w[l0.wv as usize..], &xn, &mut v);
+                matvec4(&w[l0.wq as usize..], &xn, &mut q);
+                matvec4(&w[l0.wk as usize..], &xn, &mut k);
+                matvec4(&w[l0.wv as usize..], &xn, &mut v);
                 prefixes.push(Prefix { x_in, q, k, v });
-            }
-        }
-        let mut wo_p = [0.0f32; 256];
-        for r in 0..16 {
-            for c in 0..16 {
-                wo_p[r * 16 + c] = w[l0.wo as usize + r * 16 + INTERLEAVED[c]];
             }
         }
         Decoder {
             vocab: layout.vocab,
             layout: *layout,
             w: w.to_vec(),
-            wo_p,
             prefixes,
             keys: vec![[0.0; 16]; (N_LAYER * BLOCK_SIZE) as usize],
             vals: vec![[0.0; 16]; (N_LAYER * BLOCK_SIZE) as usize],

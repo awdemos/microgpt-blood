@@ -3,7 +3,10 @@
 # then median/min/max decode tok/sec from the "tok/sec" line of each run.
 set -euo pipefail
 cd "$(dirname "$0")"
-cargo build --release
+# --llvm: the Forge backend's codegen is ~25-35% slower than LLVM for this
+# compute-bound decode loop (measured on M5 Ultra: 3.93M vs 5.27M tok/sec).
+# Build with LLVM so the benchmark reflects real throughput, not backend choice.
+forge build --release --llvm
 runs=${1:-5}
 rm -f run-*.log
 for i in $(seq 1 "$runs"); do

@@ -238,10 +238,13 @@ pub fn fast_exp4(v: V16) -> V16 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let scaled = v.mul(V16::splat(EXP_SCALE));
+        // Value conversion (truncate toward zero), matching scalar `as i32`.
+        // NOT a bit reinterpret: the scalar fast_exp converts the float VALUE
+        // to an integer, and reinterpreting the bits instead gives garbage.
         #[cfg(target_arch = "aarch64")]
         return V16(unsafe {
             vreinterpretq_f32_s32(vaddq_s32(
-                vreinterpretq_s32_f32(scaled.0),
+                vcvtq_s32_f32(scaled.0),
                 vdupq_n_s32(EXP_BIAS),
             ))
         });
@@ -249,7 +252,7 @@ pub fn fast_exp4(v: V16) -> V16 {
         return V16(unsafe {
             _mm_castsi128_ps(_mm_add_epi32(
                 _mm_set1_epi32(EXP_BIAS),
-                _mm_castps_si128(scaled.0),
+                _mm_cvttps_epi32(scaled.0),
             ))
         });
     }
