@@ -7,17 +7,17 @@
 //! 16-wide vector op covers all 4 heads at once (SIMD lane j of `score4` is
 //! exactly head j's 4-dim dot product), and `Strip` stores lm_head rows in
 //! 4-row groups with row 0 duplicated into padding slots (line 629), which is
-//! what makes the sampler's padding-mass correction exact. This port keeps
-//! row-major weights and gets its vectors from 4-row blocks and 4-lane
-//! accumulators instead; the math is identical (summation order differs, the
-//! parity test holds it within 2e-5 of the Trainer).
+//! what makes the sampler's padding-mass correction exact. This port now
+//! mirrors that packing: fc1/fc2/wo as 16-wide `Tile`s and lm_head as `Strip`s,
+//! with q/k/v head-interleaved so `score4`'s lane j is head j's dot. The math
+//! is identical to the scalar Trainer (summation order differs; the parity test
+//! holds it within 2e-5).
 
 use std::time::Instant;
 
-use crate::math::fast_exp;
-use crate::model::{Layout, ATTN_SCALE, BLOCK_SIZE, HEAD_DIM, MLP_DIM, N_EMBD, N_HEAD, N_LAYER};
+use crate::model::{Layout, ATTN_SCALE, BLOCK_SIZE, MLP_DIM, N_EMBD, N_LAYER};
 use crate::rng::Rng;
-use crate::simd::{fast_exp4 as vfast_exp4, matvec4, IN_ORDER, Tile, V16, W16};
+use crate::simd::{fast_exp4 as vfast_exp4, score4, Strip, Tile, INTERLEAVED, IN_ORDER, V16, W16};
 use crate::tokenizer::Tokenizer;
 
 /// Largest vocab the fixed logit buffer supports: 256 bytes + BOS = 257,
@@ -43,23 +43,28 @@ impl Default for Logits {
 /// residual, plus q/k/v (Blood `Prefix`, microgpt.blood line 579).
 #[derive(Clone, Copy)]
 struct Prefix {
-    x_in: [f32; 16],
-    q: [f32; 16],
-    k: [f32; 16],
-    v: [f32; 16],
+    x_in: W16,
+    q: W16,
+    k: W16,
+    v: W16,
 }
 
 pub struct Decoder {
     vocab: u64,
-    layout: Layout,
-    w: Vec<f32>,
     prefixes: Vec<Prefix>,
-    keys: Vec<[f32; 16]>,
-    vals: Vec<[f32; 16]>,
+    keys: Vec<W16>,
+    vals: Vec<W16>,
+    /// wo packed as a Blood Tile with INTERLEAVED cols so it consumes the
+    /// head-packed attention output directly (wq/wk/wv are packed only long
+    /// enough to build the prefix table in `new`, then dropped).
+    wo: Tile,
     /// fc1/fc2 packed as Blood Tiles (4 row-blocks of 16x16 each), so the MLP
     /// matvecs keep output rows in vector lanes and skip horizontal sums.
     fc1: [Tile; 4],
     fc2: [Tile; 4],
+    /// lm_head packed as Blood Strips (4 vocab rows each) so the vocab
+    /// projection emits 4 logits per lane with no horizontal sum.
+    lm: Vec<Strip>,
 }
 
 // ---- rmsnorm ----
@@ -82,12 +87,38 @@ impl Decoder {
     pub fn new(layout: &Layout, w: &[f32]) -> Self {
         let vocab = layout.vocab as usize;
         let l0 = layout.layer(0);
+        // Pack wq/wk/wv with INTERLEAVED rows (head j lands on lane j) and wo
+        // with INTERLEAVED cols (microgpt.blood 604-607), so attention runs all
+        // 4 heads at once and wo consumes the head-packed output directly.
+        let wq = Tile::pack(
+            &w[l0.wq as usize..],
+            N_EMBD as usize,
+            &INTERLEAVED,
+            &IN_ORDER,
+        );
+        let wk = Tile::pack(
+            &w[l0.wk as usize..],
+            N_EMBD as usize,
+            &INTERLEAVED,
+            &IN_ORDER,
+        );
+        let wv = Tile::pack(
+            &w[l0.wv as usize..],
+            N_EMBD as usize,
+            &INTERLEAVED,
+            &IN_ORDER,
+        );
+        let wo = Tile::pack(
+            &w[l0.wo as usize..],
+            N_EMBD as usize,
+            &IN_ORDER,
+            &INTERLEAVED,
+        );
         // Prefix table (Blood lines 637-644): for every (tok, pos),
         // x = embed + wpe, x_in = rmsnorm(x), then q/k/v from the
         // twice-rmsnorm'd vector -- the trainer normalizes the embedding
-        // once (scale_init) and again as scale_attn, and Blood's decoder
-        // mirrors that by rmsnorm'ing inside `prefix` on top of the
-        // rmsnorm'd argument it receives.
+        // once (scale_init) and again as scale_attn. q/k/v come out of the
+        // Tiles head-interleaved (lane j = head j).
         let mut prefixes = Vec::with_capacity(vocab * BLOCK_SIZE as usize);
         for tok in 0..vocab {
             for pos in 0..BLOCK_SIZE as usize {
@@ -100,13 +131,13 @@ impl Decoder {
                 rmsnorm(&x, &mut x_in);
                 let mut xn = [0.0f32; 16];
                 rmsnorm(&x_in, &mut xn);
-                let mut q = [0.0f32; 16];
-                let mut k = [0.0f32; 16];
-                let mut v = [0.0f32; 16];
-                matvec4(&w[l0.wq as usize..], &xn, &mut q);
-                matvec4(&w[l0.wk as usize..], &xn, &mut k);
-                matvec4(&w[l0.wv as usize..], &xn, &mut v);
-                prefixes.push(Prefix { x_in, q, k, v });
+                let xnv = W16::of(xn);
+                prefixes.push(Prefix {
+                    x_in: W16::of(x_in),
+                    q: wq.mul(xnv),
+                    k: wk.mul(xnv),
+                    v: wv.mul(xnv),
+                });
             }
         }
         // Pack fc1 (64x16) and fc2 (16x64) as Blood Tiles (microgpt.blood
@@ -137,34 +168,27 @@ impl Decoder {
         ];
         let fc2 = [
             Tile::pack(&fc2w[0..], MLP_DIM as usize, &IN_ORDER, &IN_ORDER),
-            Tile::pack(
-                &fc2w[16..],
-                MLP_DIM as usize,
-                &IN_ORDER,
-                &IN_ORDER,
-            ),
-            Tile::pack(
-                &fc2w[32..],
-                MLP_DIM as usize,
-                &IN_ORDER,
-                &IN_ORDER,
-            ),
-            Tile::pack(
-                &fc2w[48..],
-                MLP_DIM as usize,
-                &IN_ORDER,
-                &IN_ORDER,
-            ),
+            Tile::pack(&fc2w[16..], MLP_DIM as usize, &IN_ORDER, &IN_ORDER),
+            Tile::pack(&fc2w[32..], MLP_DIM as usize, &IN_ORDER, &IN_ORDER),
+            Tile::pack(&fc2w[48..], MLP_DIM as usize, &IN_ORDER, &IN_ORDER),
         ];
+        // lm_head as Strips: pad the vocab up to a multiple of 4 (row 0 reused
+        // for padding rows) so the projection runs 4 logits per lane.
+        let n_vocab = 4 * ((layout.vocab as usize + 3) / 4);
+        let lm = Strip::pack(
+            &w[layout.lm_head as usize..],
+            n_vocab,
+            layout.vocab as usize,
+        );
         Decoder {
             vocab: layout.vocab,
-            layout: *layout,
-            w: w.to_vec(),
             prefixes,
-            keys: vec![[0.0; 16]; (N_LAYER * BLOCK_SIZE) as usize],
-            vals: vec![[0.0; 16]; (N_LAYER * BLOCK_SIZE) as usize],
+            keys: vec![W16::zero(); (N_LAYER * BLOCK_SIZE) as usize],
+            vals: vec![W16::zero(); (N_LAYER * BLOCK_SIZE) as usize],
+            wo,
             fc1,
             fc2,
+            lm,
         }
     }
 
@@ -177,43 +201,53 @@ impl Decoder {
         self.keys[pos] = p.k;
         self.vals[pos] = p.v;
 
-        let mut attn_out = [0.0f32; 16];
-        // Per-head attention with 4-lane dots. Blood's decoder does this with
-        // one 16-wide score vector whose lane j is head j (INTERLEAVED
-        // packing); the per-head 4-dim dots are the same math.
-        for h in 0..N_HEAD as usize {
-            let hs = h * HEAD_DIM as usize;
-            let qv = V16::load(&p.q[hs..]);
-            let mut scores = [0.0f32; BLOCK_SIZE as usize];
-            let mut mx = f32::NEG_INFINITY;
-            for i in 0..=pos {
-                let s = V16::load(&self.keys[i][hs..]).mul(qv).sum() * ATTN_SCALE;
-                scores[i] = s;
-                mx = mx.max(s);
-            }
-            let mut exps = [0.0f32; BLOCK_SIZE as usize];
-            let mut sums = [0.0f32; 4];
-            for j in 0..=pos {
-                let e = fast_exp(scores[j] - mx);
-                exps[j] = e;
-                sums[j & 3] += e;
-            }
-            let inv = 1.0 / ((sums[0] + sums[1]) + (sums[2] + sums[3]));
-            for i in 0..=pos {
-                let cur = V16::load(&attn_out[hs..]);
-                let vv = V16::load(&self.vals[i][hs..]);
-                V16::store(&mut attn_out[hs..], cur.fma(vv, V16::splat(exps[i] * inv)));
-            }
+        // Packed attention (Blood 686-732): q/k/v are head-interleaved 16-wide
+        // vectors, so score4's lane j is head j's 4-dim dot and the softmax
+        // runs all 4 heads at once with no horizontal sums.
+        let (q, v) = (p.q, p.v);
+        let ascale = V16::splat(ATTN_SCALE);
+        let own = score4(q, p.k).mul(ascale);
+        let mut scores = [V16::splat(0.0); BLOCK_SIZE as usize];
+        let mut mx0 = own;
+        let mut mx1 = own;
+        let mut i = 0;
+        while i + 1 < pos {
+            scores[i] = score4(q, self.keys[i]).mul(ascale);
+            scores[i + 1] = score4(q, self.keys[i + 1]).mul(ascale);
+            mx0 = mx0.max(scores[i]);
+            mx1 = mx1.max(scores[i + 1]);
+            i += 2;
         }
+        if i < pos {
+            scores[i] = score4(q, self.keys[i]).mul(ascale);
+            mx0 = mx0.max(scores[i]);
+        }
+        let mx = mx0.max(mx1);
+        let mut sum0 = vfast_exp4(own.sub(mx));
+        let mut sum1 = V16::splat(0.0);
+        let mut ao0 = v.scale(sum0);
+        let mut ao1 = W16::zero();
+        let mut i = 0;
+        while i + 1 < pos {
+            let e0 = vfast_exp4(scores[i].sub(mx));
+            let e1 = vfast_exp4(scores[i + 1].sub(mx));
+            sum0 = sum0.add(e0);
+            sum1 = sum1.add(e1);
+            ao0 = ao0.fma(self.vals[i], e0);
+            ao1 = ao1.fma(self.vals[i + 1], e1);
+            i += 2;
+        }
+        if i < pos {
+            let e = vfast_exp4(scores[i].sub(mx));
+            sum0 = sum0.add(e);
+            ao0 = ao0.fma(self.vals[i], e);
+        }
+        let inv = V16::splat(1.0).div(sum0.add(sum1));
+        let ao = ao0.add(ao1).scale(inv);
 
-        let l0 = self.layout.layer(0);
-        let w = &self.w;
-        // wo matvec + attention residual.
+        // wo matvec + attention residual (Blood 732).
         let mut x = [0.0f32; 16];
-        matvec4(&w[l0.wo as usize..], &attn_out, &mut x);
-        for i in 0..16 {
-            x[i] += p.x_in[i];
-        }
+        self.wo.mul(ao).add(p.x_in).store(&mut x);
 
         // MLP WITHOUT a second rmsnorm (Blood's trick, lines 734-750):
         // relu^2 is 2-homogeneous, so fc2(relu^2(x*s)) == s^2 * fc2(relu^2(x));
@@ -248,17 +282,17 @@ impl Decoder {
         // 629), which is what lets sample() subtract (n - vocab) * vals[0].
         let vocab = self.vocab as usize;
         let n = 4 * ((vocab + 3) / 4);
-        matvec4(
-            &w[self.layout.lm_head as usize..],
-            &x,
-            &mut out.vals[..vocab],
-        );
+        // lm_head via Strips: 4 logits per lane, no horizontal sum. Padding
+        // rows already equal row 0 (Strip::pack), so sample()'s
+        // (n - vocab) * vals[0] subtraction stays correct.
+        let xlm = W16::of(x);
+        for (s, strip) in self.lm.iter().enumerate() {
+            let a = strip.mul(xlm).to_array();
+            out.vals[s * 4..s * 4 + 4].copy_from_slice(&a);
+        }
         let mut top = f32::NEG_INFINITY;
         for j in 0..vocab {
             top = top.max(out.vals[j]);
-        }
-        for j in vocab..n {
-            out.vals[j] = out.vals[0];
         }
         for j in n..MAX_LOGITS {
             out.vals[j] = 0.0;

@@ -256,6 +256,15 @@ impl V16 {
     pub fn splat_lane(self, i: u32) -> V16 {
         Self([self.0[i as usize]; 4])
     }
+    #[inline(always)]
+    pub fn div(self, o: V16) -> V16 {
+        Self([
+            self.0[0] / o.0[0],
+            self.0[1] / o.0[1],
+            self.0[2] / o.0[2],
+            self.0[3] / o.0[3],
+        ])
+    }
 }
 
 /// Blood's bit-trick exponential, 4 lanes at once. Same 7% bound as scalar
@@ -270,10 +279,7 @@ pub fn fast_exp4(v: V16) -> V16 {
         // to an integer, and reinterpreting the bits instead gives garbage.
         #[cfg(target_arch = "aarch64")]
         return V16(unsafe {
-            vreinterpretq_f32_s32(vaddq_s32(
-                vcvtq_s32_f32(scaled.0),
-                vdupq_n_s32(EXP_BIAS),
-            ))
+            vreinterpretq_f32_s32(vaddq_s32(vcvtq_s32_f32(scaled.0), vdupq_n_s32(EXP_BIAS)))
         });
         #[cfg(target_arch = "x86_64")]
         return V16(unsafe {
@@ -427,6 +433,72 @@ impl W16 {
 }
 
 pub const IN_ORDER: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Blood's head-interleaved permutation: output row `r` takes weight row
+/// `INTERLEAVED[r]`, so a 16-wide q/k/v vector's lane `j` (within each dim
+/// sub-vector) is head `j`. That is what lets `score4` compute all four
+/// heads' dots at once with no horizontal sum.
+pub const INTERLEAVED: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+/// Packed attention score: lane `j` is head `j`'s 4-dim dot product `q_j . k_j`
+/// (unscaled). The head dimension is the lane, so there is no reduction.
+#[inline(always)]
+pub fn score4(q: W16, k: W16) -> V16 {
+    q.a.mul(k.a).fma(q.b, k.b).fma(q.c, k.c).fma(q.d, k.d)
+}
+
+/// Blood's `Strip` (microgpt.blood line 560): a 4-output-row x 16-input block
+/// used for the vocab projection. Each of the 16 input columns is a 4-wide
+/// vector holding one weight per output row, so `Strip.mul` emits 4 logits at
+/// once (one per lane) with no horizontal sum. Rows past the vocab are packed
+/// from row 0, so padded logits equal logit 0 (Blood line 629).
+#[derive(Clone, Copy)]
+pub struct Strip {
+    pub cols: [V16; 16],
+}
+
+impl Strip {
+    /// Pack row-major `w` (`nout` rows x 16 cols) into strips of 4 rows. Rows
+    /// at or beyond `vocab` reuse row 0's weights, so padded logits equal
+    /// logit 0.
+    pub fn pack(w: &[f32], nout: usize, vocab: usize) -> Vec<Strip> {
+        let mut s = Vec::with_capacity((nout + 3) / 4);
+        let mut r = 0;
+        while r < nout {
+            let mut cols = [V16::splat(0.0); 16];
+            for c in 0..16 {
+                let mut col = [0.0f32; 4];
+                for i in 0..4 {
+                    let row = if r + i < vocab { r + i } else { 0 };
+                    col[i] = w[row * 16 + c];
+                }
+                cols[c] = V16::load(&col);
+            }
+            s.push(Strip { cols });
+            r += 4;
+        }
+        s
+    }
+
+    #[inline(always)]
+    fn half(&self, at: usize, x: V16, y: V16) -> V16 {
+        let mut s = self.cols[at].mul(x.splat_lane(0));
+        s = s.fma(self.cols[at + 1], x.splat_lane(1));
+        s = s.fma(self.cols[at + 2], x.splat_lane(2));
+        s = s.fma(self.cols[at + 3], x.splat_lane(3));
+        s = s.fma(self.cols[at + 8], y.splat_lane(0));
+        s = s.fma(self.cols[at + 9], y.splat_lane(1));
+        s = s.fma(self.cols[at + 10], y.splat_lane(2));
+        s = s.fma(self.cols[at + 11], y.splat_lane(3));
+        s
+    }
+
+    /// 4 logits for the 16-wide input, one per lane, no horizontal sum.
+    #[inline(always)]
+    pub fn mul(&self, x: W16) -> V16 {
+        self.half(0, x.a, x.c).add(self.half(4, x.b, x.d))
+    }
+}
 
 /// Blood's `Tile` (microgpt.blood line 525): a 16x16 weight block stored as
 /// 16 packed columns, each a 16-wide vector holding one weight per output row.
