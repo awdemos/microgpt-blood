@@ -8,7 +8,7 @@ use microgpt::model::{
     init_params,
     {
         LayerActs, Layout, PosActs, Trainer, ATTN_SCALE, ATTN_SIZE, BLOCK_SIZE, FC_SIZE, HEAD_DIM,
-        MLP_DIM, N_EMBD, N_HEAD, N_LAYER,
+        MLP_DIM, N_EMBD, N_HEAD,
     },
 };
 use microgpt::rng::Rng;
@@ -177,12 +177,10 @@ fn gradients_match_finite_differences_for_every_matrix() {
 #[test]
 fn decoder_logits_match_the_training_forward_pass() {
     let mut f = fixture(200);
-    let m = Decoder::new(&f.t.layout, &f.t.weights);
+    let mut m = Decoder::new(&f.t.layout, &f.t.weights);
     let vocab = f.tok.vocab_size();
     let mut logits = Logits::default();
     let mut largest = 0.0f32;
-    // Decoder::new takes &Layout; forward needs &mut, so rebuild via split borrow.
-    let mut m = m;
     for pos in 0..BLOCK_SIZE {
         let token = pos * 7 % vocab;
         f.t.forward(token, pos);
