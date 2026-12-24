@@ -1,5 +1,6 @@
 Package {
     name: "microgpt"
     version: "0.1.0"
+    src: "src"
     entry: "microgpt.main"
 }

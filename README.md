@@ -53,24 +53,16 @@ decoder's logits against the training forward pass.
 ## Notes
 
 The model has 4192 parameters: one layer, four heads, 16-wide embeddings and a
-16-character context.
+16-character context. Any byte can be a character, and lines can be any length.
 
-Training and decoding use separate forward passes. Training keeps the
-activations that backprop needs. The decoder repacks the weights once and then
-runs one token at a time:
+It decodes about 10 million tokens per second on one thread of an Apple M5 Pro.
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) explains how.
 
-- Weights are stored by column, so matrix products add up straight into their
-  output registers.
-- Queries, keys and values are interleaved across the four heads, so attention
-  scores for all heads come from plain vertical multiply-adds.
-- The embedding, first norms and first layer's queries, keys and values depend
-  only on the token and its position, so they come from a table.
-- Softmax, temperature and the weighted draw are one pass.
+## Layout
 
-It decodes 10,036,060 tokens per second on one thread of an Apple M5 Pro (median
-of 9 runs). x86-64 hasn't been tried.
-
-Any byte can be a character, and lines can be any length.
+- `src/`: the program and its tests
+- `data/`: the names it trains on
+- `docs/`: how the decoder gets its speed
 
 ## License
 
