@@ -1,6 +1,7 @@
 pub mod app;
 pub mod corpus;
 pub mod decoder;
+pub mod gguf;
 pub mod math;
 pub mod model;
 pub mod rng;
